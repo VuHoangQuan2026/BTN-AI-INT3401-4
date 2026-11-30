@@ -248,16 +248,37 @@ class TestAlphaBetaAgent(unittest.TestCase):
         board.make_move(3, 4, PLAYER_X)
         board.make_move(5, 5, PLAYER_O)
 
-        minimax = MiniMaxAgent(depth=2)
-        alphabeta = AlphaBetaAgent(depth=2)
+        minimax = MiniMaxAgent(depth=2, search_radius=1)
+        alphabeta = AlphaBetaAgent(depth=2, search_radius=1)
 
         minimax.choose_move(board, PLAYER_X)
         alphabeta.choose_move(board, PLAYER_X)
 
+        self.assertEqual(minimax.depth, alphabeta.depth)
+        self.assertEqual(minimax.search_radius, alphabeta.search_radius)
         self.assertLess(
             alphabeta.stats["nodes_visited"],
             minimax.stats["nodes_visited"],
         )
+        self.assertGreater(alphabeta.stats["pruned_branches"], 0)
+        # Require a meaningful reduction, not only a one-node difference.
+        self.assertLess(
+            alphabeta.stats["nodes_visited"],
+            minimax.stats["nodes_visited"] * 0.8,
+        )
+
+    def test_alphabeta_reports_depth_time_nodes_and_pruning(self):
+        board = Board()
+        board.make_move(4, 4, PLAYER_X)
+
+        agent = AlphaBetaAgent(depth=2, search_radius=1)
+        move = agent.choose_move(board, PLAYER_O)
+
+        self.assertIsNotNone(move)
+        self.assertEqual(agent.stats["depth"], 2)
+        self.assertGreaterEqual(agent.stats["time_taken"], 0.0)
+        self.assertGreater(agent.stats["nodes_visited"], 0)
+        self.assertGreaterEqual(agent.stats["pruned_branches"], 0)
 
 
 if __name__ == "__main__":
