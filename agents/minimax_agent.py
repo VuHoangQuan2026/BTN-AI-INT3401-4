@@ -4,7 +4,8 @@ import math
 import time
 
 from agents.base_agent import BaseAgent
-from config import BOARD_SIZE, WIN_LENGTH, EMPTY, PLAYER_X, PLAYER_O, DEFAULT_DEPTH
+from agents.evaluator import evaluate_board
+from config import BOARD_SIZE, DEFAULT_DEPTH, EMPTY, PLAYER_O, PLAYER_X
 
 
 class MiniMaxAgent(BaseAgent):
@@ -45,73 +46,9 @@ class MiniMaxAgent(BaseAgent):
                 return 1_000_000 + remaining_depth
             if winner == opponent:
                 return -1_000_000 - remaining_depth
-            return 0
+            return 0.0
 
-        score = 0
-        directions = [(0, 1), (1, 0), (1, 1), (1, -1)]
-
-        for r in range(BOARD_SIZE):
-            for c in range(BOARD_SIZE):
-                cell = board.board[r][c]
-                if cell == EMPTY:
-                    continue
-
-                for dr, dc in directions:
-                    prev_r, prev_c = r - dr, c - dc
-                    if (
-                        0 <= prev_r < BOARD_SIZE
-                        and 0 <= prev_c < BOARD_SIZE
-                        and board.board[prev_r][prev_c] == cell
-                    ):
-                        continue
-
-                    length = 0
-                    nr, nc = r, c
-                    while (
-                        0 <= nr < BOARD_SIZE
-                        and 0 <= nc < BOARD_SIZE
-                        and board.board[nr][nc] == cell
-                    ):
-                        length += 1
-                        nr += dr
-                        nc += dc
-
-                    open_ends = 0
-                    if (
-                        0 <= prev_r < BOARD_SIZE
-                        and 0 <= prev_c < BOARD_SIZE
-                        and board.board[prev_r][prev_c] == EMPTY
-                    ):
-                        open_ends += 1
-                    if (
-                        0 <= nr < BOARD_SIZE
-                        and 0 <= nc < BOARD_SIZE
-                        and board.board[nr][nc] == EMPTY
-                    ):
-                        open_ends += 1
-
-                    pattern_score = self._score_pattern(length, open_ends)
-                    if cell == player:
-                        score += pattern_score
-                    else:
-                        score -= int(pattern_score * 1.1)
-
-        return score
-
-    def _score_pattern(self, length: int, open_ends: int) -> int:
-        if length >= WIN_LENGTH:
-            return 100_000
-        if open_ends == 0:
-            return 0
-        if length == 4:
-            return 10_000 if open_ends == 2 else 1_500
-        if length == 3:
-            return 1_000 if open_ends == 2 else 150
-        if length == 2:
-            return 100 if open_ends == 2 else 20
-        if length == 1:
-            return 10 if open_ends == 2 else 2
-        return 0
+        return evaluate_board(board, player)
 
     def _minimax(self, board, depth: int, is_maximizing: bool, root_player: str) -> float:
         self.stats["nodes_visited"] += 1
