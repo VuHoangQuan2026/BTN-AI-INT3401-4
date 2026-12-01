@@ -105,6 +105,7 @@ class MiniMaxAgent(BaseAgent):
 
         self.stats["last_move"] = best_move
         self.stats["time_taken"] = time.perf_counter() - start_time
+        self.stats["depth"] = self.depth
         return best_move
 
     def format_stats(self) -> str:
@@ -113,4 +114,4 @@ class MiniMaxAgent(BaseAgent):
             f"depth={self.stats.get('depth', self.depth)} | "
             f"nodes={self.stats['nodes_visited']} | "
             f"time={self.stats['time_taken']:.4f}s"
-        )
+        )     
