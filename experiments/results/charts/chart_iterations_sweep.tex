@@ -1,0 +1,57 @@
+\documentclass[border=10pt]{standalone}
+\usepackage{fontspec}
+\setmainfont{Segoe UI}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.18}
+\usepackage{xcolor}
+
+\definecolor{wincol}{RGB}{28, 152, 92}
+\definecolor{drawcol}{RGB}{100, 116, 139}
+\definecolor{timecol}{RGB}{37, 99, 235}
+
+\begin{document}
+\begin{tikzpicture}
+\begin{axis}[
+    axis y line*=left,
+    width=13.5cm,
+    height=7.8cm,
+    ymin=0, ymax=105,
+    xmin=50, xmax=550,
+    xtick={100,300,500},
+    ylabel={Tỷ lệ (\%)},
+    xlabel={Số vòng mô phỏng iteration (cố định $c=1.4$, đối thủ AlphaBeta($d=2$), 50 ván/cấu hình)},
+    title={\textbf{Quan hệ giữa số vòng iteration, tỷ lệ Thắng/Hòa và thời gian xử lý của MCTS}},
+    ymajorgrids=true,
+    grid style={dashed, gray!35},
+    legend style={at={(0.02,0.98)}, anchor=north west, draw=gray!40, fill=white, fill opacity=0.9},
+]
+\addplot[color=wincol, mark=*, line width=1.8pt, nodes near coords, point meta=explicit symbolic, every node near coord/.append style={font=\scriptsize, anchor=north, yshift=-5pt, text=wincol}] coordinates {
+    (100,22.0) [22\%] (300,48.0) [48\%] (500,60.0) [60\%]
+};
+\addlegendentry{Tỷ lệ thắng MCTS (\%)}
+
+\addplot[color=drawcol, mark=square*, dashed, line width=1.4pt, nodes near coords, point meta=explicit symbolic, every node near coord/.append style={font=\scriptsize, anchor=north, yshift=-5pt, text=drawcol}] coordinates {
+    (100,66.0) [66\%] (300,36.0) [36\%] (500,30.0) [30\%]
+};
+\addlegendentry{Tỷ lệ hòa (\%)}
+\end{axis}
+
+\begin{axis}[
+    axis y line*=right,
+    axis x line=none,
+    width=13.5cm,
+    height=7.8cm,
+    ymin=0, ymax=380,
+    xmin=50, xmax=550,
+    ylabel={Thời gian TB / nước (ms)},
+    ylabel style={color=timecol},
+    yticklabel style={color=timecol},
+    legend style={at={(0.98,0.98)}, anchor=north east, draw=gray!40, fill=white, fill opacity=0.9},
+]
+\addplot[color=timecol, mark=triangle*, mark size=3pt, line width=1.8pt, nodes near coords, point meta=explicit symbolic, every node near coord/.append style={font=\scriptsize, anchor=south, yshift=5pt, text=timecol}] coordinates {
+    (100,84.9) [84.9 ms] (300,218.6) [218.6 ms] (500,296.6) [296.6 ms]
+};
+\addlegendentry{Thời gian TB/nước (ms)}
+\end{axis}
+\end{tikzpicture}
+\end{document}

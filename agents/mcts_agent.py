@@ -1,5 +1,7 @@
 # agents/mcts_agent.py
 
+from __future__ import annotations
+
 import math
 import random
 import time
@@ -7,16 +9,239 @@ import time
 from agents.base_agent import BaseAgent
 from config import (
     BOARD_SIZE,
-    WIN_LENGTH,
-    EMPTY,
-    PLAYER_X,
-    PLAYER_O,
     DEFAULT_MCTS_ITER,
     DEFAULT_UCT_C,
+    EMPTY,
+    PLAYER_O,
+    PLAYER_X,
+    WIN_LENGTH,
 )
 
 # 4 trục hướng chuẩn trên bàn cờ: ngang, dọc, chéo chính, chéo phụ
 _DIRECTIONS: tuple[tuple[int, int], ...] = ((0, 1), (1, 0), (1, 1), (1, -1))
+_ALL_8_DIRS: tuple[tuple[int, int], ...] = (
+    (-1, -1), (-1, 0), (-1, 1),
+    (0, -1),           (0, 1),
+    (1, -1),  (1, 0),  (1, 1),
+)
+
+_SPAN: int = WIN_LENGTH - 1
+_KEY_LEN: int = 2 * _SPAN + 1
+_FIVE: str = "m" * WIN_LENGTH
+_WALL: str = "#"
+
+# Hằng trạng thái chứng minh cho MCTS-Solver (theo góc nhìn node.player)
+PROVEN_NONE: int = 0
+PROVEN_WIN: int = 1
+PROVEN_LOSS: int = -1
+PROVEN_DRAW: int = 2
+
+# Mã mức độ đe dọa trên một đường thẳng
+T_NONE: int = 0
+T_TWO: int = 1
+T_THREE: int = 2
+T_OPEN_THREE: int = 3
+T_FOUR: int = 4
+T_OPEN_FOUR: int = 5
+T_FIVE: int = 6
+
+# Trọng số chấm điểm nước đi theo mức đe dọa trên từng đường
+_ATTACK_WEIGHTS: tuple[float, ...] = (0.0, 200.0, 1_000.0, 10_000.0, 15_000.0, 200_000.0, 10_000_000.0)
+_DEFENSE_WEIGHTS: tuple[float, ...] = (0.0, 100.0, 500.0, 6_000.0, 8_000.0, 100_000.0, 5_000_000.0)
+_CUTOFF_WINDOW_WEIGHTS: tuple[int, ...] = (0, 1, 6, 40, 300)
+
+_TRANS: dict[str, dict[int, str]] = {
+    PLAYER_X: str.maketrans({PLAYER_X: "m", PLAYER_O: "o", _WALL: "o", EMPTY: "."}),
+    PLAYER_O: str.maketrans({PLAYER_O: "m", PLAYER_X: "o", _WALL: "o", EMPTY: "."}),
+}
+
+
+def _precompute_lines() -> tuple[tuple[tuple[tuple[tuple[int, int] | None, ...], ...], ...], ...]:
+    lines = []
+    for r in range(BOARD_SIZE):
+        row_lines = []
+        for c in range(BOARD_SIZE):
+            cell_dirs = []
+            for dr, dc in _DIRECTIONS:
+                pts = []
+                for k in range(-_SPAN, _SPAN + 1):
+                    rr, cc = r + k * dr, c + k * dc
+                    if 0 <= rr < BOARD_SIZE and 0 <= cc < BOARD_SIZE:
+                        pts.append((rr, cc))
+                    else:
+                        pts.append(None)
+                cell_dirs.append(tuple(pts))
+            row_lines.append(tuple(cell_dirs))
+        lines.append(tuple(row_lines))
+    return tuple(lines)
+
+
+def _precompute_jumps() -> tuple[tuple[tuple[tuple[tuple[int, int], tuple[int, int]], ...], ...], ...]:
+    jumps = []
+    for r in range(BOARD_SIZE):
+        row_jumps = []
+        for c in range(BOARD_SIZE):
+            cell_jumps = []
+            for dr, dc in _ALL_8_DIRS:
+                jr, jc = r + 2 * dr, c + 2 * dc
+                if 0 <= jr < BOARD_SIZE and 0 <= jc < BOARD_SIZE:
+                    cell_jumps.append(((jr, jc), (r + dr, c + dc)))
+            row_jumps.append(tuple(cell_jumps))
+        jumps.append(tuple(row_jumps))
+    return tuple(jumps)
+
+
+def _precompute_windows() -> tuple[tuple[int, int, int, int, tuple[tuple[int, int], ...]], ...]:
+    windows = []
+    for r in range(BOARD_SIZE):
+        for c in range(BOARD_SIZE):
+            for dr, dc in _DIRECTIONS:
+                er = r + _SPAN * dr
+                ec = c + _SPAN * dc
+                if 0 <= er < BOARD_SIZE and 0 <= ec < BOARD_SIZE:
+                    coords = tuple((r + k * dr, c + k * dc) for k in range(WIN_LENGTH))
+                    rmin = r if r <= er else er
+                    rmax = er if er >= r else r
+                    cmin = c if c <= ec else ec
+                    cmax = ec if ec >= c else c
+                    windows.append((rmin, rmax, cmin, cmax, coords))
+    return tuple(windows)
+
+
+def _build_neighbors(radius: int) -> list[list[tuple[tuple[int, int], ...]]]:
+    table: list[list[tuple[tuple[int, int], ...]]] = []
+    for r in range(BOARD_SIZE):
+        row_nb: list[tuple[tuple[int, int], ...]] = []
+        r_min = max(0, r - radius)
+        r_max = min(BOARD_SIZE - 1, r + radius)
+        for c in range(BOARD_SIZE):
+            c_min = max(0, c - radius)
+            c_max = min(BOARD_SIZE - 1, c + radius)
+            nbs = []
+            for nr in range(r_min, r_max + 1):
+                for nc in range(c_min, c_max + 1):
+                    if nr != r or nc != c:
+                        nbs.append((nr, nc))
+            row_nb.append(tuple(nbs))
+        table.append(row_nb)
+    return table
+
+
+_LINES = _precompute_lines()
+_JUMPS = _precompute_jumps()
+_WINDOWS = _precompute_windows()
+_NEIGHBORS_CACHE: dict[int, list[list[tuple[tuple[int, int], ...]]]] = {}
+
+_FIVE_COMPLETIONS_CACHE: dict[str, tuple[int, ...]] = {}
+_CLASSIFY_CACHE: dict[str, int] = {}
+_RAW_PAIR_CACHE: dict[str, tuple[int, int]] = {}
+_RAW_URGENT_CACHE: dict[str, tuple[int | None, int | None]] = {}
+
+
+def _get_neighbors(radius: int) -> list[list[tuple[tuple[int, int], ...]]]:
+    cached = _NEIGHBORS_CACHE.get(radius)
+    if cached is None:
+        cached = _build_neighbors(radius)
+        _NEIGHBORS_CACHE[radius] = cached
+    return cached
+
+
+def _line_raw(grid: list[list[str]], r: int, c: int, d: int) -> str:
+    p0, p1, p2, p3, p4, p5, p6, p7, p8 = _LINES[r][c][d]
+    return (
+        (grid[p0[0]][p0[1]] if p0 is not None else _WALL)
+        + (grid[p1[0]][p1[1]] if p1 is not None else _WALL)
+        + (grid[p2[0]][p2[1]] if p2 is not None else _WALL)
+        + (grid[p3[0]][p3[1]] if p3 is not None else _WALL)
+        + (grid[p4[0]][p4[1]] if p4 is not None else _WALL)
+        + (grid[p5[0]][p5[1]] if p5 is not None else _WALL)
+        + (grid[p6[0]][p6[1]] if p6 is not None else _WALL)
+        + (grid[p7[0]][p7[1]] if p7 is not None else _WALL)
+        + (grid[p8[0]][p8[1]] if p8 is not None else _WALL)
+    )
+
+
+def _line_key(raw: str, player: str, place_center: bool) -> str:
+    key = raw.translate(_TRANS[player])
+    if place_center:
+        return key[:_SPAN] + "m" + key[_SPAN + 1 :]
+    return key
+
+
+def _raw_pair_threats(raw: str) -> tuple[int, int]:
+    """Trả về (threat_X, threat_O) khi đặt quân vào tâm chuỗi `raw` (có memo)."""
+    cached = _RAW_PAIR_CACHE.get(raw)
+    if cached is not None:
+        return cached
+    tx = _classify_line(_line_key(raw, PLAYER_X, place_center=True))
+    to = _classify_line(_line_key(raw, PLAYER_O, place_center=True))
+    res = (tx, to)
+    _RAW_PAIR_CACHE[raw] = res
+    return res
+
+
+def _raw_urgent_indices(raw: str) -> tuple[int | None, int | None]:
+    """Trả về (idx_hoàn_thành_5_X, idx_hoàn_thành_5_O) cho chuỗi `raw` (có memo)."""
+    cached = _RAW_URGENT_CACHE.get(raw)
+    if cached is not None:
+        return cached
+    cx = _five_completions(_line_key(raw, PLAYER_X, place_center=False))
+    co = _five_completions(_line_key(raw, PLAYER_O, place_center=False))
+    res = (cx[0] if cx else None, co[0] if co else None)
+    _RAW_URGENT_CACHE[raw] = res
+    return res
+
+
+def _five_completions(key: str) -> tuple[int, ...]:
+    cached = _FIVE_COMPLETIONS_CACHE.get(key)
+    if cached is not None:
+        return cached
+    comps: list[int] = []
+    for idx, ch in enumerate(key):
+        if ch == "." and _FIVE in (key[:idx] + "m" + key[idx + 1 :]):
+            comps.append(idx)
+    res = tuple(comps)
+    _FIVE_COMPLETIONS_CACHE[key] = res
+    return res
+
+
+def _classify_line(key: str) -> int:
+    cached = _CLASSIFY_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    if _FIVE in key:
+        res = T_FIVE
+    else:
+        n_comps = len(_five_completions(key))
+        if n_comps >= 2:
+            res = T_OPEN_FOUR
+        elif n_comps == 1:
+            res = T_FOUR
+        else:
+            max_next_comps = 0
+            for idx, ch in enumerate(key):
+                if ch == ".":
+                    nc = len(_five_completions(key[:idx] + "m" + key[idx + 1 :]))
+                    if nc > max_next_comps:
+                        max_next_comps = nc
+                        if max_next_comps >= 2:
+                            break
+            if max_next_comps >= 2:
+                res = T_OPEN_THREE
+            elif max_next_comps == 1:
+                res = T_THREE
+            else:
+                has_two = False
+                for s in range(_KEY_LEN - WIN_LENGTH + 1):
+                    win = key[s : s + WIN_LENGTH]
+                    if "o" not in win and win.count("m") >= 2:
+                        has_two = True
+                        break
+                res = T_TWO if has_two else T_NONE
+
+    _CLASSIFY_CACHE[key] = res
+    return res
 
 
 class MCTSNode:
@@ -30,6 +255,9 @@ class MCTSNode:
         "untried_moves",
         "is_terminal",
         "winner",
+        "prior",
+        "untried_priors",
+        "proven",
     )
 
     def __init__(
@@ -40,70 +268,102 @@ class MCTSNode:
         untried_moves: list[tuple[int, int]] | None = None,
         is_terminal: bool = False,
         winner: str | None = None,
+        prior: float = 1.0,
+        untried_priors: list[float] | None = None,
+        proven: int = PROVEN_NONE,
     ):
         """
-        Khởi tạo một nút MCTS mới:
+        Khởi tạo một nút MCTS mới (hỗ trợ PUCT prior, Progressive Widening và MCTS-Solver):
         - move: Tọa độ (row, col) của nước đi vừa thực hiện để tạo ra nút này (None ở nút gốc)
-        - parent: Nút cha liền trước đó trong cây (dùng để lan truyền ngược kết quả)
+        - parent: Nút cha liền trước đó trong cây
         - player: Người chơi đã thực hiện nước đi `move` để tới nút này
-        - untried_moves: Danh sách các nước đi hợp lệ tiếp theo chưa được mở rộng thành nút con
-        - is_terminal: Cache trạng thái kết thúc tại nút này để tránh tính lặp lại
-        - winner: Cache kết quả người thắng ('X', 'O', 'DRAW' hoặc None)
+        - untried_moves: Danh sách các nước đi hợp lệ chưa mở rộng (sắp tăng dần để .pop())
+        - is_terminal / winner: Cache trạng thái kết thúc tại nút này
+        - prior: Xác suất tiên nghiệm cho PUCT
+        - untried_priors: Danh sách prior song song với `untried_moves`
+        - proven: Trạng thái chứng minh PROVEN_* theo góc nhìn `player`
         """
         self.move = move
         self.parent = parent
         self.player = player
-        self.children: list["MCTSNode"] = []  # Danh sách các node con đã thực hiện expansion
-        self.visits: int = 0  # Số nước đi nk
-        self.wins: float = 0.0  # số nước đi thắng w_k,p trong simulation
-        # Tạo bản sao độc lập (list) để tránh làm thay đổi danh sách gốc bên ngoài khi .pop()
+        self.children: list["MCTSNode"] = []
+        self.visits: int = 0
+        self.wins: float = 0.0
         self.untried_moves: list[tuple[int, int]] = (
             list(untried_moves) if untried_moves is not None else []
         )
         self.is_terminal: bool = is_terminal
         self.winner: str | None = winner
+        self.prior: float = float(prior)
+        if untried_priors is not None:
+            self.untried_priors: list[float] = list(untried_priors)
+        else:
+            self.untried_priors = [1.0] * len(self.untried_moves)
+
+        if proven == PROVEN_NONE and is_terminal:
+            if winner == player and player is not None:
+                proven = PROVEN_WIN
+            elif winner == "DRAW":
+                proven = PROVEN_DRAW
+            elif winner is not None and player is not None:
+                proven = PROVEN_LOSS
+        self.proven: int = proven
 
     def uct_value(self, uct_c: float = DEFAULT_UCT_C) -> float:
-        """Tính chỉ số UCT để cân bằng giữa exploitation và exploration"""
+        """Tính chỉ số PUCT dựa trên giá trị Q, prior tiên nghiệm và số lượt thăm."""
         if self.visits == 0:
-            # Tránh lỗi chia cho 0 và ưu tiên duyệt nút chưa từng thăm ít nhất 1 lần
             return math.inf
 
-        # Số lượt thăm của nút cha (mặc định là 1 nếu là nút gốc để tránh lỗi log(0) và tránh AttributeError)
         parent_visits = self.parent.visits if self.parent is not None else 1
-        exploitation = self.wins / self.visits
-        exploration = uct_c * math.sqrt(math.log(max(1, parent_visits)) / self.visits)
-        return exploitation + exploration
+        q = 0.5 if self.proven == PROVEN_DRAW else (self.wins / self.visits)
+        exploration = uct_c * self.prior * math.sqrt(max(1, parent_visits)) / (1 + self.visits)
+        return q + exploration
 
     def is_fully_expanded(self) -> bool:
-        """Kiểm tra đã mở rộng hết toàn bộ các nước đi hợp lệ tại nút"""
+        """Kiểm tra đã mở rộng hết toàn bộ các nước đi ứng viên tại nút."""
         return len(self.untried_moves) == 0
 
     def best_child(self, uct_c: float = DEFAULT_UCT_C) -> "MCTSNode":
-        """Chọn nút con có chỉ số UCT cao nhất để tiếp tục đi sâu"""
-        # Tính log(N_parent) một lần duy nhất ngoài vòng lặp và trả về ngay nếu gặp nút chưa thăm
-        log_parent = math.log(max(1, self.visits))
-        best_node = self.children[0]
+        """Chọn nút con tối ưu theo PUCT kết hợp MCTS-Solver (ưu tiên WIN, bỏ qua nhánh thua chắc)."""
+        sqrt_parent = math.sqrt(max(1, self.visits))
+        best_node: MCTSNode | None = None
         best_score = -math.inf
+        loss_fallback: MCTSNode | None = None
+        loss_key = (-1, -math.inf)
 
         for child in self.children:
+            if child.proven == PROVEN_WIN:
+                return child
+            if child.proven == PROVEN_LOSS:
+                key = (child.visits, child.wins)
+                if key > loss_key:
+                    loss_key = key
+                    loss_fallback = child
+                continue
+
             c_visits = child.visits
             if c_visits == 0:
                 return child
-            score = (child.wins / c_visits) + uct_c * math.sqrt(log_parent / c_visits)
+
+            q = 0.5 if child.proven == PROVEN_DRAW else (child.wins / c_visits)
+            score = q + uct_c * child.prior * sqrt_parent / (1 + c_visits)
             if score > best_score:
                 best_score = score
                 best_node = child
 
-        return best_node
+        if best_node is not None:
+            return best_node
+        if loss_fallback is not None:
+            return loss_fallback
+        return self.children[0]
 
     def most_visited_child(self) -> "MCTSNode":
-        """Chọn nút con được thăm nhiều nhất (ưu tiên wins nếu bằng nhau)"""
+        """Chọn nút con được thăm nhiều nhất (ưu tiên wins nếu bằng nhau)."""
         return max(self.children, key=lambda child: (child.visits, child.wins))
 
 
 class MCTSAgent(BaseAgent):
-    """MCTS kết hợp với pruning, move ordering, heuristic rollout và tree reuse để tăng cường khả năng chiến thuật cho AI"""
+    """MCTS nâng cấp: nhận diện thế nhảy cóc/thắng kép, Heavy Playout, Tempo Cutoff, PUCT, Solver và Progressive Widening."""
 
     def __init__(
         self,
@@ -113,6 +373,10 @@ class MCTSAgent(BaseAgent):
         time_limit: float | None = None,
         rollout_depth: int = 14,
         max_branching: int = 15,
+        pw_k0: int = 4,
+        pw_c: float = 2.0,
+        pw_alpha: float = 0.5,
+        jump_moves: bool = True,
     ):
         super().__init__()
         self.iterations = max(1, iterations)
@@ -121,184 +385,242 @@ class MCTSAgent(BaseAgent):
         self.time_limit = time_limit
         self.rollout_depth = max(1, rollout_depth)
         self.max_branching = max(1, max_branching)
+        self.pw_k0 = max(1, min(self.max_branching, pw_k0))
+        self.pw_c = max(0.5, float(pw_c))
+        self.pw_alpha = max(0.1, float(pw_alpha))
+        self.jump_moves = bool(jump_moves)
 
-        # Bộ nhớ lưu trữ để tái sử dụng cây tìm kiếm (Tree Reuse) giữa các lượt
+        self._neighbors = _get_neighbors(self.search_radius)
+
+        # Bộ nhớ tái sử dụng cây tìm kiếm (Tree Reuse) giữa các lượt
         self._root: MCTSNode | None = None
         self._last_history: list[tuple[int, int]] | None = None
         self._expected_grid: list[list[str]] | None = None
+        self._reused_visits: int = 0
 
     def reset_tree(self) -> None:
         """Xóa cây tìm kiếm đã lưu khi bắt đầu ván mới hoặc đổi bàn cờ."""
         self._root = None
         self._last_history = None
         self._expected_grid = None
+        self._reused_visits = 0
 
     def _get_opponent(self, player: str) -> str:
-        """Trả về đối thủ là X/O"""
+        """Trả về đối thủ là X/O."""
         return PLAYER_O if player == PLAYER_X else PLAYER_X
 
-    def get_candidate_moves(self, board) -> list[tuple[int, int]]:
-        """Tìm các nước đi trong phạm vi search_radius quanh quân cờ giúp thu hẹp tìm kiếm không gian giao tranh"""
-        candidates: set[tuple[int, int]] = set()  # Dùng set để tự động loại bỏ trùng lặp
-        has_piece = False
-        grid = board.board
-        radius = self.search_radius
-
-        for r in range(BOARD_SIZE):
-            row_cells = grid[r]
-            for c in range(BOARD_SIZE):
-                if row_cells[c] != EMPTY:
-                    has_piece = True
-                    r_min = max(0, r - radius)
-                    r_max = min(BOARD_SIZE - 1, r + radius)
-                    c_min = max(0, c - radius)
-                    c_max = min(BOARD_SIZE - 1, c + radius)
-                    for nr in range(r_min, r_max + 1):
-                        n_row = grid[nr]
-                        for nc in range(c_min, c_max + 1):
-                            if n_row[nc] == EMPTY:
-                                candidates.add((nr, nc))
-
-        if not has_piece:  # Nếu như bàn cờ trống thì đặt quân tại trung tâm
+    def _collect_candidates(
+        self,
+        grid: list[list[str]],
+        stones: list[tuple[int, int]],
+        use_jumps: bool,
+    ) -> list[tuple[int, int]]:
+        """Thu thập các ô trống trong bán kính tìm kiếm và nước nhảy cách 1 ô có chọn lọc."""
+        stone_list = stones
+        if not stone_list:
+            stone_list = [
+                (r, c)
+                for r in range(BOARD_SIZE)
+                for c in range(BOARD_SIZE)
+                if grid[r][c] != EMPTY
+            ]
+        if not stone_list:
             center = BOARD_SIZE // 2
             return [(center, center)]
 
-        if not candidates:  # Nếu các ô xung quanh kín thì chọn từ các ô còn lại
-            return board.get_valid_moves()
+        cand_set: set[tuple[int, int]] = set()
+        neighbors = self._neighbors
+        for sr, sc in stone_list:
+            for nr, nc in neighbors[sr][sc]:
+                if grid[nr][nc] == EMPTY:
+                    cand_set.add((nr, nc))
 
-        # Không dùng sorted() vì danh sách sẽ được sắp xếp theo điểm heuristic ngay sau đó
-        return list(candidates)
+        if use_jumps:
+            for sr, sc in stone_list:
+                for (jr, jc), (mr, mc) in _JUMPS[sr][sc]:
+                    if grid[mr][mc] == EMPTY and grid[jr][jc] == EMPTY:
+                        cand_set.add((jr, jc))
 
-    def _update_frontier(
+        if not cand_set:
+            return [
+                (r, c)
+                for r in range(BOARD_SIZE)
+                for c in range(BOARD_SIZE)
+                if grid[r][c] == EMPTY
+            ]
+        return list(cand_set)
+
+    def get_candidate_moves(self, board) -> list[tuple[int, int]]:
+        """Tìm các nước đi ứng viên quanh các quân đã đánh (gồm nước nhảy cách 1 ô nếu bật)."""
+        return self._collect_candidates(board.board, board.move_history, self.jump_moves)
+
+    def _frontier_push(
         self,
         grid: list[list[str]],
         frontier: set[tuple[int, int]],
+        log: list[tuple[tuple[int, int], bool, list[tuple[int, int]]]],
         row: int,
         col: int,
-    ) -> None:
-        """Cập nhật tăng dần vùng giao tranh quanh nước vừa đánh (row, col) trong O(1)."""
-        frontier.discard((row, col))
-        radius = self.search_radius
-        r_min = max(0, row - radius)
-        r_max = min(BOARD_SIZE - 1, row + radius)
-        c_min = max(0, col - radius)
-        c_max = min(BOARD_SIZE - 1, col + radius)
+    ) -> list[tuple[int, int]]:
+        """Cập nhật tăng dần frontier sau khi đánh tại (row, col) và ghi nhận vào undo log."""
+        pos = (row, col)
+        removed = pos in frontier
+        if removed:
+            frontier.discard(pos)
 
-        for nr in range(r_min, r_max + 1):
-            n_row = grid[nr]
-            for nc in range(c_min, c_max + 1):
-                if n_row[nc] == EMPTY:
-                    frontier.add((nr, nc))
+        added: list[tuple[int, int]] = []
+        for nr, nc in self._neighbors[row][col]:
+            if grid[nr][nc] == EMPTY:
+                npos = (nr, nc)
+                if npos not in frontier:
+                    frontier.add(npos)
+                    added.append(npos)
+
+        log.append((pos, removed, added))
+        return added
+
+    @staticmethod
+    def _frontier_pop(
+        frontier: set[tuple[int, int]],
+        log: list[tuple[tuple[int, int], bool, list[tuple[int, int]]]],
+    ) -> None:
+        """Hoàn tác cập nhật frontier gần nhất theo thứ tự LIFO."""
+        pos, removed, added = log.pop()
+        for npos in added:
+            frontier.discard(npos)
+        if removed:
+            frontier.add(pos)
 
     def _analyze_move_threat(
         self, grid: list[list[str]], row: int, col: int, player: str
-    ) -> tuple[bool, int]:
+    ) -> tuple[int, int, int, int, int, int]:
         """
-        Phân tích nhanh nếu `player` đặt quân vào (row, col):
-        Trả về (thắng_ngay_5_quân, số_thế_4_mở_tạo_được).
+        Phân tích đe dọa khi `player` đặt quân vào (row, col) trên cả 4 hướng (có bắt nhảy cóc).
+        Trả về bộ đếm theo số hướng: (five, open_four, four, open_three, three, two).
         """
-        open_four_target = WIN_LENGTH - 1
-        open_fours = 0
+        counts = [0, 0, 0, 0, 0, 0, 0]
+        is_x = player == PLAYER_X
+        for d in range(4):
+            tx, to = _raw_pair_threats(_line_raw(grid, row, col, d))
+            counts[tx if is_x else to] += 1
+        return (
+            counts[T_FIVE],
+            counts[T_OPEN_FOUR],
+            counts[T_FOUR],
+            counts[T_OPEN_THREE],
+            counts[T_THREE],
+            counts[T_TWO],
+        )
 
-        for dr, dc in _DIRECTIONS:
-            count = 1
+    def _analyze_both(
+        self, grid: list[list[str]], row: int, col: int, player: str
+    ) -> tuple[
+        tuple[int, int, int, int, int, int],
+        tuple[int, int, int, int, int, int],
+    ]:
+        """Phân tích đồng thời thế công của `player` và thế chặn đối thủ chỉ với 1 lần đọc bàn cờ."""
+        my_c = [0, 0, 0, 0, 0, 0, 0]
+        op_c = [0, 0, 0, 0, 0, 0, 0]
+        if player == PLAYER_X:
+            for d in range(4):
+                tx, to = _raw_pair_threats(_line_raw(grid, row, col, d))
+                my_c[tx] += 1
+                op_c[to] += 1
+        else:
+            for d in range(4):
+                tx, to = _raw_pair_threats(_line_raw(grid, row, col, d))
+                my_c[to] += 1
+                op_c[tx] += 1
+        return (
+            (my_c[T_FIVE], my_c[T_OPEN_FOUR], my_c[T_FOUR], my_c[T_OPEN_THREE], my_c[T_THREE], my_c[T_TWO]),
+            (op_c[T_FIVE], op_c[T_OPEN_FOUR], op_c[T_FOUR], op_c[T_OPEN_THREE], op_c[T_THREE], op_c[T_TWO]),
+        )
 
-            fr, fc = row + dr, col + dc
-            while 0 <= fr < BOARD_SIZE and 0 <= fc < BOARD_SIZE and grid[fr][fc] == player:
-                count += 1
-                fr += dr
-                fc += dc
+    @staticmethod
+    def _score_from_threats(
+        mine: tuple[int, int, int, int, int, int],
+        theirs: tuple[int, int, int, int, int, int],
+        row: int,
+        col: int,
+    ) -> float:
+        center = BOARD_SIZE // 2
+        score = float(BOARD_SIZE - max(abs(row - center), abs(col - center))) + random.random() * 0.5
 
-            br, bc = row - dr, col - dc
-            while 0 <= br < BOARD_SIZE and 0 <= bc < BOARD_SIZE and grid[br][bc] == player:
-                count += 1
-                br -= dr
-                bc -= dc
+        my_five, my_of4, my_f4, my_o3, my_t3, my_t2 = mine
+        th_five, th_of4, th_f4, th_o3, th_t3, th_t2 = theirs
 
-            if count >= WIN_LENGTH:
-                return True, open_fours
+        score += (
+            my_five * _ATTACK_WEIGHTS[T_FIVE]
+            + my_of4 * _ATTACK_WEIGHTS[T_OPEN_FOUR]
+            + my_f4 * _ATTACK_WEIGHTS[T_FOUR]
+            + my_o3 * _ATTACK_WEIGHTS[T_OPEN_THREE]
+            + my_t3 * _ATTACK_WEIGHTS[T_THREE]
+            + my_t2 * _ATTACK_WEIGHTS[T_TWO]
+        )
+        score += (
+            th_five * _DEFENSE_WEIGHTS[T_FIVE]
+            + th_of4 * _DEFENSE_WEIGHTS[T_OPEN_FOUR]
+            + th_f4 * _DEFENSE_WEIGHTS[T_FOUR]
+            + th_o3 * _DEFENSE_WEIGHTS[T_OPEN_THREE]
+            + th_t3 * _DEFENSE_WEIGHTS[T_THREE]
+            + th_t2 * _DEFENSE_WEIGHTS[T_TWO]
+        )
 
-            if count == open_four_target:
-                open_front = (
-                    0 <= fr < BOARD_SIZE and 0 <= fc < BOARD_SIZE and grid[fr][fc] == EMPTY
-                )
-                open_back = (
-                    0 <= br < BOARD_SIZE and 0 <= bc < BOARD_SIZE and grid[br][bc] == EMPTY
-                )
-                if open_front and open_back:
-                    open_fours += 1
+        # Thưởng thế thắng kép của mình: 4-4, 4-3, 3-3
+        if my_f4 + my_of4 >= 2:
+            score += 200_000.0
+        elif my_f4 >= 1 and my_o3 >= 1:
+            score += 150_000.0
+        elif my_o3 >= 2:
+            score += 50_000.0
 
-        return False, open_fours
+        # Thưởng phòng thủ thế thắng kép của đối thủ
+        if th_f4 + th_of4 >= 2:
+            score += 160_000.0
+        elif th_f4 >= 1 and th_o3 >= 1:
+            score += 120_000.0
+        elif th_o3 >= 2:
+            score += 40_000.0
+
+        return score
 
     def _score_move_fast(
         self, grid: list[list[str]], row: int, col: int, player: str
     ) -> float:
-        """Chấm điểm heuristic cục bộ cực nhanh tại ô (row, col) cho Move Ordering."""
-        opponent = self._get_opponent(player)
-        center = BOARD_SIZE // 2
-        # Ưu tiên nhẹ gần tâm + nhiễu nhỏ để phá hòa ngẫu nhiên
-        score = float(BOARD_SIZE - max(abs(row - center), abs(col - center))) + random.random()
+        """Chấm điểm heuristic cục bộ (hỗ trợ thế nhảy cóc & combo) cho Move Ordering / PUCT prior."""
+        mine, theirs = self._analyze_both(grid, row, col, player)
+        return self._score_from_threats(mine, theirs, row, col)
 
-        for dr, dc in _DIRECTIONS:
-            # 1. Đánh giá chiều tấn công của `player`
-            my_len = 1
-            fr, fc = row + dr, col + dc
-            while 0 <= fr < BOARD_SIZE and 0 <= fc < BOARD_SIZE and grid[fr][fc] == player:
-                my_len += 1
-                fr += dr
-                fc += dc
-            br, bc = row - dr, col - dc
-            while 0 <= br < BOARD_SIZE and 0 <= bc < BOARD_SIZE and grid[br][bc] == player:
-                my_len += 1
-                br -= dr
-                bc -= dc
+    def _order_moves_with_priors(
+        self,
+        grid: list[list[str]],
+        candidates: set[tuple[int, int]] | list[tuple[int, int]],
+        player: str,
+    ) -> tuple[list[tuple[int, int]], list[float]]:
+        """
+        Sắp xếp toàn bộ ứng viên theo điểm tăng dần (để .pop() lấy nước tốt nhất)
+        và tính phân phối prior chuẩn hóa cho PUCT (không cắt cứng mất nước đi).
+        """
+        if not candidates:
+            return [], []
 
-            if my_len >= WIN_LENGTH:
-                score += 1_000_000.0
-            elif my_len > 1:
-                my_open = 0
-                if 0 <= fr < BOARD_SIZE and 0 <= fc < BOARD_SIZE and grid[fr][fc] == EMPTY:
-                    my_open += 1
-                if 0 <= br < BOARD_SIZE and 0 <= bc < BOARD_SIZE and grid[br][bc] == EMPTY:
-                    my_open += 1
-                if my_open > 0:
-                    if my_len == 4:
-                        score += 100_000.0 if my_open == 2 else 15_000.0
-                    elif my_len == 3:
-                        score += 8_000.0 if my_open == 2 else 800.0
-                    elif my_len == 2:
-                        score += 400.0 if my_open == 2 else 50.0
+        scored = [
+            (self._score_move_fast(grid, r, c, player), (r, c)) for r, c in candidates
+        ]
+        scored.sort(key=lambda item: item[0])
 
-            # 2. Đánh giá chiều phòng thủ (chặn `opponent`)
-            opp_len = 1
-            fr, fc = row + dr, col + dc
-            while 0 <= fr < BOARD_SIZE and 0 <= fc < BOARD_SIZE and grid[fr][fc] == opponent:
-                opp_len += 1
-                fr += dr
-                fc += dc
-            br, bc = row - dr, col - dc
-            while 0 <= br < BOARD_SIZE and 0 <= bc < BOARD_SIZE and grid[br][bc] == opponent:
-                opp_len += 1
-                br -= dr
-                bc -= dc
+        n = len(scored)
+        raw_priors = [math.sqrt(max(sc, 1.0)) for sc, _ in scored]
+        total_raw = sum(raw_priors)
+        uniform = 0.25 / n
+        if total_raw > 0.0:
+            inv_total = 0.75 / total_raw
+            priors = [p * inv_total + uniform for p in raw_priors]
+        else:
+            priors = [1.0 / n] * n
 
-            if opp_len >= WIN_LENGTH:
-                score += 900_000.0
-            elif opp_len > 1:
-                opp_open = 0
-                if 0 <= fr < BOARD_SIZE and 0 <= fc < BOARD_SIZE and grid[fr][fc] == EMPTY:
-                    opp_open += 1
-                if 0 <= br < BOARD_SIZE and 0 <= bc < BOARD_SIZE and grid[br][bc] == EMPTY:
-                    opp_open += 1
-                if opp_open > 0:
-                    if opp_len == 4:
-                        score += 90_000.0 if opp_open == 2 else 12_000.0
-                    elif opp_len == 3:
-                        score += 7_000.0 if opp_open == 2 else 600.0
-                    elif opp_len == 2:
-                        score += 300.0 if opp_open == 2 else 40.0
-
-        return score
+        moves = [mv for _, mv in scored]
+        return moves, priors
 
     def _order_moves(
         self,
@@ -306,17 +628,13 @@ class MCTSAgent(BaseAgent):
         candidates: set[tuple[int, int]] | list[tuple[int, int]],
         player: str,
     ) -> list[tuple[int, int]]:
-        """
-        Sắp xếp các nước ứng viên theo điểm tăng dần (để .pop() lấy nước tốt nhất trước)
-        và giới hạn tối đa `self.max_branching` nhánh tốt nhất (Progressive Widening nhẹ).
-        """
-        scored = [
-            (self._score_move_fast(grid, r, c, player), (r, c)) for r, c in candidates
-        ]
-        scored.sort(key=lambda item: item[0])
-        if len(scored) > self.max_branching:
-            scored = scored[-self.max_branching :]
-        return [move for _, move in scored]
+        """Wrapper giữ tương thích trả về danh sách nước đã sắp xếp tăng dần."""
+        moves, _ = self._order_moves_with_priors(grid, candidates, player)
+        return moves
+
+    def _widen_limit(self, visits: int) -> int:
+        """Ngưỡng số nút con tối đa tại node theo Progressive Widening."""
+        return max(self.pw_k0, int(self.pw_c * (max(1, visits) ** self.pw_alpha)))
 
     def _find_forced_move(
         self,
@@ -325,127 +643,208 @@ class MCTSAgent(BaseAgent):
         candidates: list[tuple[int, int]] | None = None,
     ) -> tuple[int, int] | None:
         """
-        Kiểm tra xem có nước đi bắt buộc không theo thứ tự ưu tiên:
-        1. Nếu có 4 thẳng hàng thì đánh ngay để thắng (tạo 5)
-        2. Nếu đối phương có 4 thẳng hàng thì chặn lại ngay
-        3. Nước tạo thế 4 mở (từ 3 mở / gãy nhịp) để thắng chắc lượt sau
-        4. Nước chặn đối phương tạo thế 4 mở
+        Tìm nước đi bắt buộc theo thứ tự ưu tiên chiến thuật:
+        1. Tạo 5 thắng ngay
+        2. Chặn đối thủ tạo 5 ngay
+        3. Tạo 4 mở / 4-4, hoặc 4-3, hoặc 3-3 (3-3 chỉ đi khi đối thủ không có nước 4 mở/4-4)
+        4. Chặn đối thủ tạo 4 mở / 4-4, rồi 4-3, rồi 3-3
         """
-        opponent = self._get_opponent(player)
         grid = board.board
         moves = candidates if candidates is not None else self.get_candidate_moves(board)
 
-        block_win: tuple[int, int] | None = None
-        best_open_four: tuple[int, int] | None = None
-        best_open_four_score = -math.inf
-        block_open_four: tuple[int, int] | None = None
-        block_open_four_score = -math.inf
+        opp_five: tuple[int, int] | None = None
+        opp_five_sc = -math.inf
+
+        my_catA: tuple[int, int] | None = None
+        my_catA_sc = -math.inf
+        my_catB: tuple[int, int] | None = None
+        my_catB_sc = -math.inf
+        my_catC: tuple[int, int] | None = None
+        my_catC_sc = -math.inf
+
+        opp_catA: tuple[int, int] | None = None
+        opp_catA_sc = -math.inf
+        opp_catB: tuple[int, int] | None = None
+        opp_catB_sc = -math.inf
+        opp_catC: tuple[int, int] | None = None
+        opp_catC_sc = -math.inf
 
         for r, c in moves:
             if grid[r][c] != EMPTY:
                 continue
 
-            # Kiểm tra thắng ngay hoặc tạo 4 mở cho mình
-            wins_now, my_open_fours = self._analyze_move_threat(grid, r, c, player)
-            if wins_now:
+            mine, theirs = self._analyze_both(grid, r, c, player)
+            my_five, my_of4, my_f4, my_o3, _, _ = mine
+            if my_five > 0:
                 return (r, c)
-            if my_open_fours > 0:
-                sc = self._score_move_fast(grid, r, c, player)
-                if sc > best_open_four_score:
-                    best_open_four_score = sc
-                    best_open_four = (r, c)
 
-            # Kiểm tra chặn thắng ngay hoặc chặn 4 mở của đối thủ
-            opp_wins_now, opp_open_fours = self._analyze_move_threat(grid, r, c, opponent)
-            if opp_wins_now and block_win is None:
-                block_win = (r, c)
-            elif opp_open_fours > 0:
-                sc = self._score_move_fast(grid, r, c, player)
-                if sc > block_open_four_score:
-                    block_open_four_score = sc
-                    block_open_four = (r, c)
+            sc = self._score_from_threats(mine, theirs, r, c)
+            th_five, th_of4, th_f4, th_o3, _, _ = theirs
 
-        if block_win is not None:
-            return block_win
-        if best_open_four is not None:
-            return best_open_four
-        if block_open_four is not None:
-            return block_open_four
+            if th_five > 0 and sc > opp_five_sc:
+                opp_five_sc = sc
+                opp_five = (r, c)
+
+            if (my_of4 >= 1 or (my_f4 + my_of4) >= 2) and sc > my_catA_sc:
+                my_catA_sc = sc
+                my_catA = (r, c)
+            elif my_f4 >= 1 and my_o3 >= 1 and sc > my_catB_sc:
+                my_catB_sc = sc
+                my_catB = (r, c)
+            elif my_o3 >= 2 and sc > my_catC_sc:
+                my_catC_sc = sc
+                my_catC = (r, c)
+
+            if (th_of4 >= 1 or (th_f4 + th_of4) >= 2) and sc > opp_catA_sc:
+                opp_catA_sc = sc
+                opp_catA = (r, c)
+            elif th_f4 >= 1 and th_o3 >= 1 and sc > opp_catB_sc:
+                opp_catB_sc = sc
+                opp_catB = (r, c)
+            elif th_o3 >= 2 and sc > opp_catC_sc:
+                opp_catC_sc = sc
+                opp_catC = (r, c)
+
+        if opp_five is not None:
+            return opp_five
+        if my_catA is not None:
+            return my_catA
+        if my_catB is not None:
+            return my_catB
+        if my_catC is not None and opp_catA is None:
+            return my_catC
+        if opp_catA is not None:
+            return opp_catA
+        if opp_catB is not None:
+            return opp_catB
+        if opp_catC is not None:
+            return opp_catC
         return None
 
-    def _evaluate_board_fast(self, grid: list[list[str]]) -> float:
+    def _evaluate_board_fast(
+        self,
+        grid: list[list[str]],
+        next_player: str = PLAYER_X,
+        stones: list[tuple[int, int]] | None = None,
+    ) -> float:
         """
-        Đánh giá nhanh trạng thái bàn cờ khi dừng sớm rollout (Heuristic Cutoff),
-        trả về xác suất thắng liên tục trong đoạn [0.0, 1.0] theo góc nhìn của PLAYER_X.
+        Đánh giá nhanh có xét lượt đi (Tempo-aware Cutoff) dựa trên các cửa sổ 5 ô giao vùng
+        giao tranh; trả về xác suất thắng trong [0.0, 1.0] theo góc nhìn PLAYER_X.
         """
-        score_x = 0
-        score_o = 0
+        if stones:
+            rmin = BOARD_SIZE
+            rmax = -1
+            cmin = BOARD_SIZE
+            cmax = -1
+            for sr, sc in stones:
+                if sr < rmin:
+                    rmin = sr
+                if sr > rmax:
+                    rmax = sr
+                if sc < cmin:
+                    cmin = sc
+                if sc > cmax:
+                    cmax = sc
+        else:
+            rmin = BOARD_SIZE
+            rmax = -1
+            cmin = BOARD_SIZE
+            cmax = -1
+            for r in range(BOARD_SIZE):
+                row_cells = grid[r]
+                for c in range(BOARD_SIZE):
+                    if row_cells[c] != EMPTY:
+                        if r < rmin:
+                            rmin = r
+                        if r > rmax:
+                            rmax = r
+                        if c < cmin:
+                            cmin = c
+                        if c > cmax:
+                            cmax = c
 
-        for r in range(BOARD_SIZE):
-            row_cells = grid[r]
-            for c in range(BOARD_SIZE):
-                cell = row_cells[c]
-                if cell == EMPTY:
-                    continue
-
-                for dr, dc in _DIRECTIONS:
-                    prev_r, prev_c = r - dr, c - dc
-                    if (
-                        0 <= prev_r < BOARD_SIZE
-                        and 0 <= prev_c < BOARD_SIZE
-                        and grid[prev_r][prev_c] == cell
-                    ):
-                        continue
-
-                    length = 1
-                    nr, nc = r + dr, c + dc
-                    while (
-                        0 <= nr < BOARD_SIZE
-                        and 0 <= nc < BOARD_SIZE
-                        and grid[nr][nc] == cell
-                    ):
-                        length += 1
-                        nr += dr
-                        nc += dc
-
-                    if length >= WIN_LENGTH:
-                        pts = 100_000
-                    else:
-                        open_ends = 0
-                        if (
-                            0 <= prev_r < BOARD_SIZE
-                            and 0 <= prev_c < BOARD_SIZE
-                            and grid[prev_r][prev_c] == EMPTY
-                        ):
-                            open_ends += 1
-                        if (
-                            0 <= nr < BOARD_SIZE
-                            and 0 <= nc < BOARD_SIZE
-                            and grid[nr][nc] == EMPTY
-                        ):
-                            open_ends += 1
-
-                        if open_ends == 0:
-                            continue
-                        if length == 4:
-                            pts = 12_000 if open_ends == 2 else 2_000
-                        elif length == 3:
-                            pts = 1_200 if open_ends == 2 else 180
-                        elif length == 2:
-                            pts = 100 if open_ends == 2 else 20
-                        else:
-                            pts = 10 if open_ends == 2 else 2
-
-                    if cell == PLAYER_X:
-                        score_x += pts
-                    else:
-                        score_o += pts
-
-        diff = score_x - score_o
-        if diff == 0:
+        if rmax < 0:
             return 0.5
-        clamped = max(-10.0, min(10.0, diff / 2500.0))
+
+        sx = 0.0
+        so = 0.0
+        comp_x: set[tuple[int, int]] = set()
+        comp_o: set[tuple[int, int]] = set()
+
+        for wr_min, wr_max, wc_min, wc_max, coords in _WINDOWS:
+            if wr_max < rmin or wr_min > rmax or wc_max < cmin or wc_min > cmax:
+                continue
+
+            cx = 0
+            co = 0
+            empty_pt: tuple[int, int] | None = None
+            for pr, pc in coords:
+                cell = grid[pr][pc]
+                if cell == PLAYER_X:
+                    cx += 1
+                    if co > 0:
+                        break
+                elif cell == PLAYER_O:
+                    co += 1
+                    if cx > 0:
+                        break
+                else:
+                    empty_pt = (pr, pc)
+            else:
+                if cx > 0:
+                    if cx >= WIN_LENGTH:
+                        return 1.0
+                    sx += _CUTOFF_WINDOW_WEIGHTS[cx]
+                    if cx == WIN_LENGTH - 1 and empty_pt is not None:
+                        comp_x.add(empty_pt)
+                elif co > 0:
+                    if co >= WIN_LENGTH:
+                        return 0.0
+                    so += _CUTOFF_WINDOW_WEIGHTS[co]
+                    if co == WIN_LENGTH - 1 and empty_pt is not None:
+                        comp_o.add(empty_pt)
+
+        # Kiểm tra tempo: bên sắp đi có nước tạo 5 ngay thì thắng tuyệt đối
+        next_comps = comp_x if next_player == PLAYER_X else comp_o
+        opp_comps = comp_o if next_player == PLAYER_X else comp_x
+        if next_comps:
+            return 1.0 if next_player == PLAYER_X else 0.0
+        if len(opp_comps) >= 2:
+            return 0.0 if next_player == PLAYER_X else 1.0
+
+        if next_player == PLAYER_X:
+            sx *= 1.15
+        else:
+            so *= 1.15
+
+        diff = sx - so
+        if diff == 0.0:
+            return 0.5
+        clamped = max(-10.0, min(10.0, diff / 60.0))
         return 1.0 / (1.0 + math.exp(-clamped))
+
+    @staticmethod
+    def _urgent_move(
+        grid: list[list[str]],
+        player: str,
+        last_own: tuple[int, int] | None,
+        last_opp: tuple[int, int] | None,
+    ) -> tuple[int, int] | None:
+        """Tìm nhanh nước thắng ngay hoặc chặn 4 ngay quanh nước đi gần nhất trong Rollout."""
+        opponent = PLAYER_O if player == PLAYER_X else PLAYER_X
+        for owner, anchor in ((player, last_own), (opponent, last_opp)):
+            if anchor is None:
+                continue
+            ar, ac = anchor
+            is_x = owner == PLAYER_X
+            for d in range(4):
+                ix, io = _raw_urgent_indices(_line_raw(grid, ar, ac, d))
+                comp_idx = ix if is_x else io
+                if comp_idx is not None:
+                    pt = _LINES[ar][ac][d][comp_idx]
+                    if pt is not None and grid[pt[0]][pt[1]] == EMPTY:
+                        return pt
+        return None
 
     def _rollout(
         self,
@@ -453,68 +852,78 @@ class MCTSAgent(BaseAgent):
         next_player: str,
         initial_frontier: set[tuple[int, int]] | None = None,
         played_moves: list[tuple[int, int]] | None = None,
+        frontier_log: list[tuple[tuple[int, int], bool, list[tuple[int, int]]]] | None = None,
     ) -> str | float:
         """
-        Giai đoạn 3 (Simulation): Chơi ngẫu nhiên có định hướng vùng lân cận với giới hạn
-        `rollout_depth`, chọn nước O(1) bằng swap-and-pop và lượng giá heuristic khi cắt sớm.
+        Giai đoạn 3 (Simulation): Heavy Playout nhẹ ưu tiên nước thắng/chặn 4 quanh nước cuối,
+        còn lại chọn ngẫu nhiên O(1) trên frontier bằng swap-and-pop và lượng giá Tempo-aware Cutoff.
         """
+        grid = sim_board.board
         if initial_frontier is None:
             is_over, winner = sim_board.is_terminal()
             if is_over:
-                return winner
-            frontier_set = set(self.get_candidate_moves(sim_board))  # Vùng giao tranh
+                return winner  # type: ignore[return-value]
+            frontier = set(self._collect_candidates(grid, sim_board.move_history, use_jumps=False))
+            local_log: list[tuple[tuple[int, int], bool, list[tuple[int, int]]]] | None = []
+        elif frontier_log is None:
+            # Chế độ gọi độc lập: không làm biến đổi set `initial_frontier` của người gọi
+            frontier = set(initial_frontier)
+            local_log = []
         else:
-            frontier_set = set(initial_frontier)  # Vùng giao tranh kế thừa tăng dần
+            frontier = initial_frontier
+            local_log = frontier_log
 
-        frontier_list = list(frontier_set)
-        current_player = next_player  # Thiết lập người chơi đánh trong mô phỏng
-        grid = sim_board.board
-        radius = self.search_radius
+        cand_list = list(frontier)
+        current_player = next_player
+        history = sim_board.move_history
 
         for _ in range(self.rollout_depth):
-            # Nếu như hết các nước vùng lân cận thì xét đến các nước hợp lệ
-            if not frontier_list:
-                valid_moves = sim_board.get_valid_moves()
-                if not valid_moves:
-                    return "DRAW"
-                frontier_set.update(valid_moves)
-                frontier_list = list(frontier_set)
+            n_hist = len(history)
+            last_opp = history[-1] if n_hist >= 1 else None
+            last_own = history[-2] if n_hist >= 2 else None
 
-            # Chọn và xóa nước đi ngẫu nhiên trong O(1) bằng kỹ thuật swap-and-pop
-            idx = random.randrange(len(frontier_list))
-            move = frontier_list[idx]
-            frontier_list[idx] = frontier_list[-1]
-            frontier_list.pop()
-            frontier_set.discard(move)
+            move = self._urgent_move(grid, current_player, last_own, last_opp)
+            if move is None:
+                while cand_list:
+                    idx = random.randrange(len(cand_list))
+                    cand = cand_list[idx]
+                    cand_list[idx] = cand_list[-1]
+                    cand_list.pop()
+                    if cand in frontier and grid[cand[0]][cand[1]] == EMPTY:
+                        move = cand
+                        break
+
+                if move is None:
+                    valid_moves = sim_board.get_valid_moves()
+                    if not valid_moves:
+                        return "DRAW"
+                    cand_list = valid_moves
+                    idx = random.randrange(len(cand_list))
+                    move = cand_list[idx]
+                    cand_list[idx] = cand_list[-1]
+                    cand_list.pop()
+
             r, c = move
-
             sim_board.make_move(r, c, current_player)
             if played_moves is not None:
                 played_moves.append(move)
 
-            # Kiểm tra kết thúc O(1) nhờ Board.is_terminal() đã tối ưu theo nước vừa đánh
             is_over, winner = sim_board.is_terminal()
             if is_over:
+                if local_log is not None:
+                    added = self._frontier_push(grid, frontier, local_log, r, c)
+                    if added:
+                        cand_list.extend(added)
                 return winner  # type: ignore[return-value]
 
-            # Mở rộng danh sách ô ứng viên xung quanh nước vừa đánh
-            r_min = max(0, r - radius)
-            r_max = min(BOARD_SIZE - 1, r + radius)
-            c_min = max(0, c - radius)
-            c_max = min(BOARD_SIZE - 1, c + radius)
-            for nr in range(r_min, r_max + 1):  # Kiểm tra IndexError qua biên r_min..r_max
-                n_row = grid[nr]
-                for nc in range(c_min, c_max + 1):
-                    if n_row[nc] == EMPTY:
-                        pos = (nr, nc)
-                        if pos not in frontier_set:
-                            frontier_set.add(pos)
-                            frontier_list.append(pos)
+            if local_log is not None:
+                added = self._frontier_push(grid, frontier, local_log, r, c)
+                if added:
+                    cand_list.extend(added)
 
-            current_player = self._get_opponent(current_player)  # Chuyển giao lượt chơi
+            current_player = self._get_opponent(current_player)
 
-        # Hết độ sâu mô phỏng mà chưa phân thắng bại -> đánh giá nhanh trả về điểm liên tục [0.0, 1.0]
-        return self._evaluate_board_fast(grid)
+        return self._evaluate_board_fast(grid, current_player, sim_board.move_history)
 
     def _backpropagate(self, node: MCTSNode, result: str | float | None) -> None:
         """
@@ -541,13 +950,81 @@ class MCTSAgent(BaseAgent):
                     current.wins += 1.0
                 current = current.parent
 
+    @staticmethod
+    def _update_proven(node: MCTSNode) -> None:
+        """
+        Lan truyền ngược trạng thái chứng minh MCTS-Solver lên các nút tổ tiên.
+        Lưu ý: coi tập ứng viên đã sinh ở mỗi nút là đầy đủ trong vùng giao tranh cục bộ.
+        """
+        parent = node.parent
+        while parent is not None:
+            old = parent.proven
+            has_child_win = False
+            all_children_proven = bool(parent.children)
+            all_children_loss = bool(parent.children)
+            has_child_draw = False
+
+            for ch in parent.children:
+                p = ch.proven
+                if p == PROVEN_WIN:
+                    has_child_win = True
+                    break
+                if p == PROVEN_NONE:
+                    all_children_proven = False
+                    all_children_loss = False
+                elif p == PROVEN_DRAW:
+                    has_child_draw = True
+                    all_children_loss = False
+                elif p != PROVEN_LOSS:
+                    all_children_loss = False
+
+            if has_child_win:
+                new_proven = PROVEN_LOSS
+            elif not parent.untried_moves and all_children_proven:
+                if all_children_loss:
+                    new_proven = PROVEN_WIN
+                elif has_child_draw:
+                    new_proven = PROVEN_DRAW
+                else:
+                    new_proven = PROVEN_NONE
+            else:
+                new_proven = PROVEN_NONE
+
+            if new_proven == old:
+                break
+            parent.proven = new_proven
+            parent = parent.parent
+
+    @staticmethod
+    def _proven_label(root: MCTSNode) -> str | None:
+        """Chuyển trạng thái proven của root (lưu player=đối thủ) sang góc nhìn người sắp đi."""
+        if root.proven == PROVEN_LOSS:
+            return "WIN"
+        if root.proven == PROVEN_WIN:
+            return "LOSS"
+        if root.proven == PROVEN_DRAW:
+            return "DRAW"
+        return None
+
+    def _select_final_child(self, root: MCTSNode) -> MCTSNode:
+        """Chọn nước đi cuối cùng tại root: ưu tiên thắng chắc, tránh thua chắc, sau đó Robust Child."""
+        for ch in root.children:
+            if ch.proven == PROVEN_WIN:
+                return ch
+
+        non_loss = [ch for ch in root.children if ch.proven != PROVEN_LOSS]
+        if non_loss:
+            return max(non_loss, key=lambda ch: (ch.visits, ch.wins))
+        return max(root.children, key=lambda ch: (ch.visits, ch.wins))
+
     def _prepare_root(
         self,
         board,
         player: str,
         root_candidates: list[tuple[int, int]],
-    ) -> MCTSNode:
-        """Tái sử dụng nhánh cây tìm kiếm từ lượt trước nếu khớp lịch sử ván đấu, ngược lại tạo gốc mới."""
+        build_if_missing: bool = True,
+    ) -> MCTSNode | None:
+        """Tái sử dụng nhánh cây tìm kiếm từ lượt trước nếu khớp lịch sử ván đấu."""
         history = board.move_history
         if (
             self._root is not None
@@ -559,7 +1036,6 @@ class MCTSAgent(BaseAgent):
             new_moves = history[len(self._last_history) :]
             candidate_node: MCTSNode | None = self._root
             check_grid = [row[:] for row in self._expected_grid]
-            # Xác định người đi nước đầu tiên trong new_moves dựa trên nút lưu trước đó
             mover = (
                 self._get_opponent(self._root.player)
                 if self._root.player in (PLAYER_X, PLAYER_O)
@@ -591,21 +1067,29 @@ class MCTSAgent(BaseAgent):
             ):
                 candidate_node.parent = None
                 self._root = candidate_node
+                self._reused_visits = candidate_node.visits
                 return candidate_node
 
-        # Không khớp nhánh cũ (ván mới hoặc nước đi ngoài nhánh đã mở rộng) -> tạo root mới
         self.reset_tree()
+        if not build_if_missing:
+            return None
+
         is_over, winner = board.is_terminal()
-        ordered_candidates = (
-            [] if is_over else self._order_moves(board.board, root_candidates, player)
-        )
+        if is_over:
+            ordered_moves: list[tuple[int, int]] = []
+            ordered_priors: list[float] = []
+        else:
+            ordered_moves, ordered_priors = self._order_moves_with_priors(
+                board.board, root_candidates, player
+            )
         return MCTSNode(
             move=None,
             parent=None,
             player=self._get_opponent(player),
-            untried_moves=ordered_candidates,
+            untried_moves=ordered_moves,
             is_terminal=is_over,
             winner=winner,
+            untried_priors=ordered_priors,
         )
 
     def _save_tree_after_move(
@@ -615,7 +1099,7 @@ class MCTSAgent(BaseAgent):
         matched_child: MCTSNode | None = None
         if root is not None:
             for ch in root.children:
-                if ch.move == chosen_move:
+                if ch.move == chosen_move and ch.player == player:
                     matched_child = ch
                     break
 
@@ -630,102 +1114,167 @@ class MCTSAgent(BaseAgent):
         next_grid[chosen_move[0]][chosen_move[1]] = player
         self._expected_grid = next_grid
 
+    def _record_stats(
+        self,
+        *,
+        move: tuple[int, int] | None,
+        nodes_visited: int,
+        iterations: int,
+        reused_visits: int,
+        root_visits: int,
+        proven: str | None,
+        start_time: float,
+    ) -> None:
+        self.stats["last_move"] = move
+        self.stats["nodes_visited"] = nodes_visited
+        self.stats["iterations"] = iterations
+        self.stats["uct_c"] = self.uct_c
+        self.stats["reused_visits"] = reused_visits
+        self.stats["root_visits"] = root_visits
+        self.stats["proven"] = proven
+        self.stats["time_taken"] = time.perf_counter() - start_time
+
     def choose_move(self, board, player: str) -> tuple[int, int] | None:
         """Chọn nước đi tối ưu cho `player` sau khi chạy `self.iterations` vòng mô phỏng MCTS."""
         self.reset_stats()
-        self.stats["iterations"] = self.iterations
-        self.stats["uct_c"] = self.uct_c
-        start_time = time.perf_counter()  # Performace counter dùng để đo thời gian thực thi
+        start_time = time.perf_counter()
 
         valid_moves = board.get_valid_moves()
         if not valid_moves:
-            # Hết nước đi, cập nhật để tránh hiển thị sai thời gian của lượt đi trước
             self.reset_tree()
-            self.stats["iterations"] = 0
-            self.stats["time_taken"] = time.perf_counter() - start_time
+            self._record_stats(
+                move=None,
+                nodes_visited=0,
+                iterations=0,
+                reused_visits=0,
+                root_visits=0,
+                proven=None,
+                start_time=start_time,
+            )
             return None
 
         root_candidates = self.get_candidate_moves(board)
 
-        # Thoát sớm nếu chỉ có duy nhất 1 nước ứng viên (ví dụ bàn cờ trống đi vào tâm)
+        # Thoát sớm nếu chỉ có duy nhất 1 ứng viên (ví dụ bàn trống đánh vào tâm)
         if len(root_candidates) == 1:
             only_move = root_candidates[0]
-            self._save_tree_after_move(board, player, only_move, self._root)
-            self.stats["last_move"] = only_move
-            self.stats["nodes_visited"] = 1
-            self.stats["iterations"] = 0
-            self.stats["time_taken"] = time.perf_counter() - start_time
+            synced_root = self._prepare_root(
+                board, player, root_candidates, build_if_missing=False
+            )
+            reused_visits = self._reused_visits
+            root_visits = synced_root.visits if synced_root is not None else 0
+            proven_lbl = self._proven_label(synced_root) if synced_root is not None else None
+            self._save_tree_after_move(board, player, only_move, synced_root)
+            self._record_stats(
+                move=only_move,
+                nodes_visited=1,
+                iterations=0,
+                reused_visits=reused_visits,
+                root_visits=root_visits,
+                proven=proven_lbl,
+                start_time=start_time,
+            )
             return only_move
 
-        # Thắng ngay, chặn thua ngay hoặc bắt thế 4 mở không cần chạy cây tìm kiếm
+        # Nước bắt buộc: tạo 5, chặn 5, tạo/chặn 4 mở và thế thắng kép (4-4, 4-3, 3-3)
         forced = self._find_forced_move(board, player, root_candidates)
         if forced is not None:
-            self._save_tree_after_move(board, player, forced, self._root)
-            self.stats["last_move"] = forced
-            self.stats["nodes_visited"] = 1
-            self.stats["iterations"] = 0
-            self.stats["time_taken"] = time.perf_counter() - start_time
+            synced_root = self._prepare_root(
+                board, player, root_candidates, build_if_missing=False
+            )
+            reused_visits = self._reused_visits
+            root_visits = synced_root.visits if synced_root is not None else 0
+            proven_lbl = self._proven_label(synced_root) if synced_root is not None else None
+            self._save_tree_after_move(board, player, forced, synced_root)
+            self._record_stats(
+                move=forced,
+                nodes_visited=1,
+                iterations=0,
+                reused_visits=reused_visits,
+                root_visits=root_visits,
+                proven=proven_lbl,
+                start_time=start_time,
+            )
             return forced
 
-        # Khởi tạo hoặc tái sử dụng root từ lượt trước (Tree Reuse)
-        root = self._prepare_root(board, player, root_candidates)
+        # Khởi tạo hoặc tái sử dụng gốc cây từ lượt trước (Tree Reuse)
+        root = self._prepare_root(board, player, root_candidates, build_if_missing=True)
+        assert root is not None
+        reused_visits = self._reused_visits
         nodes_created = 1
 
-        # Clone bàn cờ một lần duy nhất, dùng stack hoàn tác (undo_move) sau mỗi iteration
+        # Clone bàn cờ 1 lần và duy trì một frontier dùng chung kèm undo log (giảm GC)
         sim_board = board.clone()
         grid = sim_board.board
-        base_frontier = set(root_candidates)
+        frontier: set[tuple[int, int]] = set(
+            self._collect_candidates(grid, sim_board.move_history, use_jumps=False)
+        )
+        fr_log: list[tuple[tuple[int, int], bool, list[tuple[int, int]]]] = []
+
         deadline = (
             (start_time + self.time_limit) if self.time_limit is not None else None
         )
         actual_iterations = 0
 
         for i in range(self.iterations):
-            # Kiểm tra giới hạn thời gian mỗi 16 iterations để giảm overhead gọi perf_counter()
             if deadline is not None and (i & 15) == 0 and i > 0:
                 if time.perf_counter() >= deadline:
                     break
 
             node = root
             current_player = player
-            iter_frontier = set(base_frontier)
             played_moves: list[tuple[int, int]] = []
 
-            # 1. Selection (Lựa chọn): Đi sâu theo nhánh có điểm UCT cao nhất tới nút chưa mở rộng hết
-            # Thêm điều kiện node.children tránh ValueError khi gọi max([]) và dùng cache node.is_terminal
-            while not node.is_terminal and node.is_fully_expanded() and node.children:
+            # 1. Selection (PUCT + Solver + Progressive Widening)
+            while (
+                not node.is_terminal
+                and node.proven == PROVEN_NONE
+                and node.children
+                and (not node.untried_moves or len(node.children) >= self._widen_limit(node.visits))
+            ):
                 node = node.best_child(self.uct_c)
                 mr, mc = node.move  # type: ignore[misc]
                 sim_board.make_move(mr, mc, current_player)
                 played_moves.append((mr, mc))
-                self._update_frontier(grid, iter_frontier, mr, mc)
+                self._frontier_push(grid, frontier, fr_log, mr, mc)
                 current_player = self._get_opponent(current_player)
 
-            # 2. Expansion (Mở rộng): Lấy 1 nước điểm cao nhất chưa thử (.pop() cuối mảng) để tạo nút con mới
-            if not node.is_terminal and node.untried_moves:
+            # 2. Expansion: mở rộng thêm 1 nước tiềm năng nếu chưa chạm ngưỡng Progressive Widening
+            if (
+                not node.is_terminal
+                and node.proven == PROVEN_NONE
+                and node.untried_moves
+                and len(node.children) < self._widen_limit(node.visits)
+            ):
                 move = node.untried_moves.pop()
+                child_prior = node.untried_priors.pop() if node.untried_priors else 1.0
                 mr, mc = move
                 sim_board.make_move(mr, mc, current_player)
                 played_moves.append(move)
-                self._update_frontier(grid, iter_frontier, mr, mc)
+                self._frontier_push(grid, frontier, fr_log, mr, mc)
                 next_player = self._get_opponent(current_player)
 
                 child_is_over, child_winner = sim_board.is_terminal()
                 if child_is_over:
-                    child_untried: list[tuple[int, int]] = []
+                    child_moves: list[tuple[int, int]] = []
+                    child_priors: list[float] = []
                 else:
-                    if not iter_frontier:
-                        iter_frontier.update(sim_board.get_valid_moves())
-                    child_untried = self._order_moves(grid, iter_frontier, next_player)
+                    child_cands = self._collect_candidates(
+                        grid, sim_board.move_history, self.jump_moves
+                    )
+                    child_moves, child_priors = self._order_moves_with_priors(
+                        grid, child_cands, next_player
+                    )
 
-                # Cập nhật nút con vào cây với cache trạng thái kết thúc
                 child_node = MCTSNode(
                     move=move,
                     parent=node,
                     player=current_player,
-                    untried_moves=child_untried,
+                    untried_moves=child_moves,
                     is_terminal=child_is_over,
                     winner=child_winner,
+                    prior=child_prior,
+                    untried_priors=child_priors,
                 )
                 node.children.append(child_node)
                 nodes_created += 1
@@ -733,35 +1282,58 @@ class MCTSAgent(BaseAgent):
                 node = child_node
                 current_player = next_player
 
-            # 3. Simulation (Mô phỏng): Dùng kết quả cache nếu nút lá đã kết thúc, ngược lại chạy rollout
+            # 3. Simulation: dùng kết quả chứng minh/kết thúc nếu có, ngược lại Heavy Playout
             if node.is_terminal:
                 result: str | float | None = node.winner
+            elif node.proven == PROVEN_WIN:
+                result = node.player
+            elif node.proven == PROVEN_LOSS:
+                result = self._get_opponent(node.player) if node.player is not None else "DRAW"
+            elif node.proven == PROVEN_DRAW:
+                result = "DRAW"
             else:
                 result = self._rollout(
-                    sim_board, current_player, iter_frontier, played_moves
+                    sim_board,
+                    current_player,
+                    frontier,
+                    played_moves,
+                    frontier_log=fr_log,
                 )
 
-            # Hoàn tác toàn bộ nước đi trên sim_board để tái sử dụng cho iteration tiếp theo
+            # Hoàn tác toàn bộ nước đi & frontier theo thứ tự ngược
             for mr, mc in reversed(played_moves):
                 sim_board.undo_move(mr, mc)
+                self._frontier_pop(frontier, fr_log)
 
-            # 4. Backpropagation (Lan truyền ngược): Cộng dồn kết quả ngược lên các nút tổ tiên
+            # 4. Backpropagation & Solver propagation
             self._backpropagate(node, result)
-            actual_iterations += 1
+            if node.proven != PROVEN_NONE:
+                self._update_proven(node)
 
-        # Chốt nước đi theo chiến lược Robust Child (nút con có số lượt thăm cao nhất)
+            actual_iterations += 1
+            if root.proven != PROVEN_NONE:
+                break
+
         if root.children:
-            best_child = root.most_visited_child()
+            best_child = self._select_final_child(root)
             best_move = best_child.move
             self._save_tree_after_move(board, player, best_move, root)  # type: ignore[arg-type]
+        elif root.untried_moves:
+            best_move = root.untried_moves[-1]
+            self.reset_tree()
         else:
             best_move = root_candidates[0]
             self.reset_tree()
 
-        self.stats["last_move"] = best_move
-        self.stats["nodes_visited"] = nodes_created
-        self.stats["iterations"] = actual_iterations
-        self.stats["time_taken"] = time.perf_counter() - start_time
+        self._record_stats(
+            move=best_move,
+            nodes_visited=nodes_created,
+            iterations=actual_iterations,
+            reused_visits=reused_visits,
+            root_visits=root.visits,
+            proven=self._proven_label(root),
+            start_time=start_time,
+        )
         return best_move
 
     def format_stats(self) -> str:
@@ -771,5 +1343,6 @@ class MCTSAgent(BaseAgent):
             f"iter={self.stats.get('iterations', self.iterations)} | "
             f"c={self.stats.get('uct_c', self.uct_c)} | "
             f"nodes={self.stats['nodes_visited']} | "
-            f"time={self.stats['time_taken']:.4f}s"
+            f"time={self.stats['time_taken']:.4f}s | "
+            f"reused={self.stats.get('reused_visits', 0)}"
         )

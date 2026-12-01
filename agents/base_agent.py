@@ -6,6 +6,9 @@ import time
 
 class BaseAgent(ABC):
     def __init__(self):
+        """
+        
+        """
         self.stats = {
             "last_move": None,
             "time_taken": 0.0,
